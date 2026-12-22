@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/build.yml'
       - 'padlink-game.zip'
+      - 'icon.png'
+      - 'make_icon.py'
+      - 'patch_latency.py'
 
 permissions:
   contents: write
@@ -27,6 +30,16 @@ jobs:
           unzip -q ./padlink-game.zip -d project
           GRADLEW=$(find project -name gradlew -type f | head -n 1)
           echo "PROJECT_DIR=$(dirname "$GRADLEW")" >> $GITHUB_ENV
+
+      - name: Appliquer le correctif de latence
+        run: python3 patch_latency.py "$PROJECT_DIR"
+
+      - name: Remplacer l'icone (si icon.png existe)
+        run: |
+          if [ -f icon.png ]; then
+            pip install pillow
+            python3 make_icon.py "$PROJECT_DIR" icon.png
+          fi
 
       - name: Creer le keystore de debug
         run: |
