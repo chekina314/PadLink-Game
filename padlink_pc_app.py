@@ -7,6 +7,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import subprocess
 import socket
 import struct
 import threading
@@ -32,6 +33,81 @@ except Exception as e:  # noqa
 
 VIGEM_URL = "https://github.com/nefarius/ViGEmBus/releases"
 APP_NAME = "PadLink Receiver"
+CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PadLinkReceiver")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except Exception:
+        pass
+
+
+def ensure_firewall(port, cfg):
+    """Ouvre le port dans le pare-feu Windows (une seule fois, avec confirmation UAC)."""
+    if cfg.get("fw_port") == port:
+        return
+    cmd = (f'netsh advfirewall firewall add rule name="PadLink Receiver TCP {port}" dir=in action=allow '
+           f'protocol=TCP localport={port} & netsh advfirewall firewall add rule '
+           f'name="PadLink Receiver UDP {port}" dir=in action=allow protocol=UDP localport={port}')
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            subprocess.run(cmd, shell=True, capture_output=True)
+        else:
+            ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
+        cfg["fw_port"] = port
+        save_config(cfg)
+    except Exception:
+        pass
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return f'"{pyw if os.path.exists(pyw) else exe}" "{os.path.abspath(__file__)}"'
+
+
+def set_autostart(enabled):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, "PadLinkReceiver", 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, "PadLinkReceiver")
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+def detect_bt_com():
+    """Cherche un port COM Bluetooth (Standard Serial over Bluetooth link)."""
+    if serial is None:
+        return ""
+    try:
+        from serial.tools import list_ports
+        for p in list_ports.comports():
+            if "bluetooth" in (p.description or "").lower():
+                return p.device
+    except Exception:
+        pass
+    return ""
 
 
 def build_button_map():
@@ -446,9 +522,10 @@ class App(tk.Tk):
         except Exception:
             pass
         self.configure(bg=self.BG)
-        self.geometry("460x680")
+        self.geometry("460x740")
         self.resizable(False, False)
         self.rx = Receiver()
+        self.cfg = load_config()
         self.shown_logs = 0
 
         tk.Label(self, text="PADLINK RECEIVER", bg=self.BG, fg=self.CYAN,
@@ -469,10 +546,10 @@ class App(tk.Tk):
         row = tk.Frame(card, bg=self.PANEL)
         row.pack(fill="x")
         tk.Label(row, text="Port :", bg=self.PANEL, fg=self.TEXT).pack(side="left")
-        self.port_var = tk.StringVar(value="5555")
+        self.port_var = tk.StringVar(value=str(self.cfg.get("port", 5555)))
         tk.Entry(row, textvariable=self.port_var, width=7, bg=self.BG, fg=self.TEXT,
                  insertbackground=self.TEXT, relief="flat").pack(side="left", padx=8)
-        self.inv_var = tk.BooleanVar(value=True)
+        self.inv_var = tk.BooleanVar(value=self.cfg.get("invert", True))
         tk.Checkbutton(row, text="Inverser stick haut/bas", variable=self.inv_var,
                        bg=self.PANEL, fg=self.TEXT, selectcolor=self.BG,
                        activebackground=self.PANEL, activeforeground=self.TEXT
@@ -482,9 +559,20 @@ class App(tk.Tk):
         brow.pack(fill="x", pady=(8, 0))
         tk.Label(brow, text="Bluetooth - port COM (ex: COM5) :", bg=self.PANEL,
                  fg=self.TEXT).pack(side="left")
-        self.com_var = tk.StringVar(value="")
+        self.com_var = tk.StringVar(value=self.cfg.get("com", "") or detect_bt_com())
         tk.Entry(brow, textvariable=self.com_var, width=8, bg=self.BG, fg=self.TEXT,
                  insertbackground=self.TEXT, relief="flat").pack(side="left", padx=8)
+
+        self.auto_var = tk.BooleanVar(value=self.cfg.get("windows_start", False))
+        orow = tk.Frame(card, bg=self.PANEL)
+        orow.pack(fill="x", pady=(8, 0))
+        tk.Checkbutton(orow, text="Lancer avec Windows", variable=self.auto_var, command=self.on_autostart,
+                       bg=self.PANEL, fg=self.TEXT, selectcolor=self.BG, activebackground=self.PANEL,
+                       activeforeground=self.TEXT).pack(side="left")
+        tk.Button(orow, text="Reglages Bluetooth", relief="flat", bg=self.BG, fg=self.CYAN,
+                  command=lambda: os.startfile("ms-settings:bluetooth")).pack(side="right")
+        tk.Button(orow, text="Detecter COM", relief="flat", bg=self.BG, fg=self.CYAN,
+                  command=self.on_detect_com).pack(side="right", padx=6)
 
         self.btn = tk.Button(self, text="DEMARRER", command=self.toggle, bg=self.CYAN,
                              fg="#001018", font=("Segoe UI", 12, "bold"), relief="flat",
@@ -508,10 +596,25 @@ class App(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self.tick)
+        if self.cfg.get("auto_start", True):
+            self.after(400, self.toggle)  # demarrage automatique
 
     def warn(self, text):
         tk.Label(self, text=text, bg="#3B1114", fg="#FF8A80",
                  font=("Segoe UI", 9)).pack(fill="x", padx=16, pady=4)
+
+    def on_autostart(self):
+        set_autostart(self.auto_var.get())
+        self.cfg["windows_start"] = self.auto_var.get()
+        save_config(self.cfg)
+
+    def on_detect_com(self):
+        com = detect_bt_com()
+        if com:
+            self.com_var.set(com)
+            self.rx.log(f"Port COM Bluetooth detecte : {com}")
+        else:
+            self.rx.log("Aucun port COM Bluetooth : creez-le dans Reglages Bluetooth > Plus de parametres > Ports COM > Ajouter > Entrant")
 
     def toggle(self):
         if self.rx.running:
@@ -525,6 +628,9 @@ class App(tk.Tk):
         except ValueError:
             self.status.config(text="Port invalide (1 a 65535)", fg="#FF8A80")
             return
+        self.cfg.update({"port": port, "invert": self.inv_var.get(), "com": self.com_var.get().strip().upper()})
+        save_config(self.cfg)
+        ensure_firewall(port, self.cfg)
         err = self.rx.start(port, self.inv_var.get(), self.com_var.get().strip().upper())
         if err:
             self.status.config(text="Erreur : voir ci-dessous", fg="#FF8A80")
