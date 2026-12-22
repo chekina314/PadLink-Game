@@ -12,6 +12,8 @@ import struct
 import threading
 import time
 import tkinter as tk
+import os
+import sys
 import webbrowser
 from collections import deque
 from tkinter import ttk
@@ -109,6 +111,8 @@ class Receiver:
         self.current = set()
         self.unknown = set()
         self.kb_held = set()
+        self.mx = 0.0
+        self.my = 0.0
         self.logs = deque(maxlen=200)
         self.last_msg = 0.0
         self.last_client = ""
@@ -240,9 +244,14 @@ class Receiver:
         if t == "state":
             self.handle_state(d)
         elif t == "mouse_move":
-            ctypes.windll.user32.mouse_event(
-                MOUSEEVENTF_MOVE, int(float(d.get("dx", 0)) * self.mouse_sens),
-                int(float(d.get("dy", 0)) * self.mouse_sens), 0, 0)
+            # on garde les fractions de pixel : plus de perte ni de saccades
+            self.mx += float(d.get("dx", 0)) * self.mouse_sens
+            self.my += float(d.get("dy", 0)) * self.mouse_sens
+            ix, iy = int(self.mx), int(self.my)
+            self.mx -= ix
+            self.my -= iy
+            if ix or iy:
+                ctypes.windll.user32.mouse_event(MOUSEEVENTF_MOVE, ix, iy, 0, 0)
         elif t == "mouse_scroll":
             ctypes.windll.user32.mouse_event(
                 MOUSEEVENTF_WHEEL, 0, 0, int(-float(d.get("dy", 0)) * 120), 0)
@@ -429,6 +438,13 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
+        try:  # icone de la fenetre (icon.ico a cote du programme)
+            base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+            ico = os.path.join(base, "icon.ico")
+            if os.path.exists(ico):
+                self.iconbitmap(ico)
+        except Exception:
+            pass
         self.configure(bg=self.BG)
         self.geometry("460x680")
         self.resizable(False, False)
@@ -561,4 +577,9 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    try:  # horloge Windows plus precise + priorite un peu plus haute (moins de latence)
+        ctypes.windll.winmm.timeBeginPeriod(1)
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)
+    except Exception:
+        pass
     App().mainloop()
